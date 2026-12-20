@@ -54,9 +54,9 @@ const firebaseConfig = {
   appId: "1:1035242845088:web:04c9d09bd52f54f66e2ac5"
 };
 // ══════════════════════════════════════════════════════════════
-// Reparaciones JMM · V2.0.1
+// Reparaciones JMM · V2.2.0
 // ══════════════════════════════════════════════════════════════
-const APP_VERSION = "2.1.0";
+const APP_VERSION = "2.2.0";
 const app  = initializeApp(firebaseConfig);
 const db   = getFirestore(app);
 const auth = getAuth(app);
@@ -969,6 +969,10 @@ async function wizSave(opts){
     fechaRetiro:fromInputDate($("w-fret").value), estadoPago:$("w-pago").value,
     total:num($("w-total").value),
   };
+  { // si escribiste "ale-penko" y ya existe "Ale penko", se usa el nombre de la ficha existente
+    const typed=data.cliente;
+    if(typed){ const sim=allClientes.find(c=>norm(c.nombre)===norm(typed)) || allClientes.find(c=>ckey(c.nombre)===ckey(typed)); if(sim && sim.nombre!==typed) data.cliente=sim.nombre; }
+  }
   const btn=$("w-next"); btn.disabled=true;
   try{
     let id=wiz.id;
@@ -1001,8 +1005,118 @@ async function deleteRep(id){
 // ══════════════════════════════════════════════════════════
 // ── CLIENTES ──────────────────────────────────────────────
 // ══════════════════════════════════════════════════════════
+// ══════════════════════════════════════════════════════════
+// ── CLIENTES REPETIDOS: detectar y unir ───────────────────
+// ══════════════════════════════════════════════════════════
+const stripAcc = s => (s||"").toString().normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase();
+const ckey = s => stripAcc(s).replace(/[^a-z0-9]/g,"");                                   // "Ale-Penko" = "ale penko" = "ALE.PENKO"
+const tkey = s => stripAcc(s).split(/[^a-z0-9]+/).filter(Boolean).sort().join("");        // "Perez Juan" = "Juan Perez"
+const phoneKey = s => { const d=(s||"").replace(/\D/g,""); return d.length>=8 ? d.slice(-8) : ""; };
+function editDist(a,b,max){
+  if(Math.abs(a.length-b.length)>max) return max+1;
+  let prev=Array.from({length:b.length+1},(_,i)=>i);
+  for(let i=1;i<=a.length;i++){
+    const cur=[i]; let best=i;
+    for(let j=1;j<=b.length;j++){ const v=Math.min(prev[j]+1,cur[j-1]+1,prev[j-1]+(a[i-1]===b[j-1]?0:1)); cur[j]=v; if(v<best) best=v; }
+    if(best>max) return max+1; prev=cur;
+  }
+  return prev[b.length];
+}
+function repCounts(){ const m=new Map(); allRecords.forEach(r=>{ const k=norm(r.cliente); if(k) m.set(k,(m.get(k)||0)+1); }); return m; }
+function dupIgn(){ try{ return JSON.parse(localStorage.getItem("jmm_dup_ign")||"[]"); }catch(e){ return []; } }
+const dupSig = ids => [...ids].sort().join("|");
+function dupGroups(){
+  const cs=allClientes.filter(c=>ckey(c.nombre));
+  const par=new Map(cs.map(c=>[c.id,c.id])), edges=[];
+  const find=x=>{ while(par.get(x)!==x){ par.set(x,par.get(par.get(x))); x=par.get(x); } return x; };
+  const link=(a,b,why)=>{ edges.push([a,b,why]); const ra=find(a), rb=find(b); if(ra!==rb) par.set(ra,rb); };
+  const bucket=(keyFn,why)=>{ const m=new Map(); cs.forEach(c=>{ const k=keyFn(c); if(!k) return; if(m.has(k)) link(m.get(k),c.id,why); else m.set(k,c.id); }); };
+  bucket(c=>ckey(c.nombre),"mismo nombre");
+  bucket(c=>tkey(c.nombre),"mismo nombre en otro orden");
+  bucket(c=>phoneKey(c.telefono),"mismo teléfono");
+  bucket(c=>norm(c.email),"mismo mail");
+  for(let i=0;i<cs.length;i++){ const a=ckey(cs[i].nombre); if(a.length<6) continue;
+    for(let j=i+1;j<cs.length;j++){ const b=ckey(cs[j].nombre); if(b.length<6||a===b) continue;
+      const max=Math.min(a.length,b.length)>=12?2:1; if(editDist(a,b,max)<=max) link(cs[i].id,cs[j].id,"nombre parecido"); } }
+  const cnt=repCounts(), groups=new Map();
+  cs.forEach(c=>{ const r=find(c.id); if(!groups.has(r)) groups.set(r,[]); groups.get(r).push(c); });
+  const ign=new Set(dupIgn()), out=[];
+  groups.forEach((members,root)=>{
+    if(members.length<2) return;
+    const ids=members.sort((a,b)=>((cnt.get(norm(b.nombre))||0)-(cnt.get(norm(a.nombre))||0)) || ((b.telefono?1:0)-(a.telefono?1:0))).map(c=>c.id);
+    if(ign.has(dupSig(ids))) return;
+    const set=new Set(ids); let why=[...new Set(edges.filter(e=>set.has(e[0])).map(e=>e[2]))]; if(why.includes("mismo nombre")) why=why.filter(x=>x!=="mismo nombre en otro orden");
+    out.push({ ids, why });
+  });
+  return out;
+}
+let dupCache=[], mergeCtx=null;
+function dupHtml(){
+  dupCache=dupGroups();
+  if(!dupCache.length) return `<div class="empty ok">${ic("check")}<b>No hay clientes repetidos</b><span>Todo en orden.</span></div>`;
+  const cnt=repCounts();
+  return `<p class="muted">Elegí qué ficha queda en cada grupo. Las reparaciones de las otras pasan a ese nombre y se completan los datos que falten. Se guarda una copia para poder deshacerlo.</p>`+
+  dupCache.map((g,i)=>{
+    const rows=g.ids.map((id,j)=>{ const c=allClientes.find(x=>x.id===id), n=cnt.get(norm(c.nombre))||0;
+      return `<label class="dup-opt"><input type="radio" name="dg${i}" value="${esc(id)}" ${j===0?"checked":""}><div><b>${esc(c.nombre)}</b><small>${esc([c.telefono,c.email].filter(Boolean).join(" · ")||"sin datos de contacto")} · ${n} reparación${n===1?"":"es"}</small></div>${j===0?`<span class="tag">sugerido</span>`:""}</label>`; }).join("");
+    return `<div class="dupg"><div class="dup-why">${esc(g.why.join(" · "))}</div>${rows}<div class="btn-row mt"><button class="btn primary sm grow" data-act="dupMerge" data-g="${i}">${ic("check")} Unir en el elegido</button><button class="btn ghost sm" data-act="dupIgnore" data-g="${i}">No son iguales</button></div></div>`;
+  }).join("");
+}
+function planMerge(keepId,otherIds){
+  const keep=allClientes.find(c=>c.id===keepId), others=otherIds.map(id=>allClientes.find(c=>c.id===id)).filter(Boolean);
+  if(!keep||!others.length) return null;
+  const members=[keep,...others], keys=new Set(members.map(c=>ckey(c.nombre))), names=new Set(members.map(c=>norm(c.nombre)));
+  const reps=allRecords.filter(r=>r.cliente && r.cliente!==keep.nombre && (keys.has(ckey(r.cliente))||names.has(norm(r.cliente))));
+  return { keep, others, members, reps };
+}
+async function execMerge(plan){
+  const { keep, others, members, reps } = plan;
+  const strip=c=>{ const { id, ...d }=c; return d; };
+  const log={ fecha:Date.now(), nombre:keep.nombre, keepId:keep.id, keepAntes:strip(keep), borrados:others.map(c=>({ id:c.id, data:strip(c) })), renombradas:reps.map(r=>({ id:r.id, antes:r.cliente })) };
+  await setDoc(doc(db,"config","ultima_union"),log);               // 1) copia para poder deshacer, antes de tocar nada
+  const patch={};                                                   // 2) completar la ficha que queda
+  ["telefono","email","direccion","dni"].forEach(k=>{ if(!keep[k]){ const o=others.find(c=>c[k]); if(o) patch[k]=o[k]; } });
+  const notas=[...new Set(members.map(c=>(c.notas||"").trim()).filter(Boolean))].join(" · "); if(notas && notas!==(keep.notas||"")) patch.notas=notas;
+  if(!keep.fav && others.some(c=>c.fav)) patch.fav=true;
+  if(Object.keys(patch).length) await updateDoc(doc(db,"clientes",keep.id),patch);
+  for(let i=0;i<reps.length;i+=400){                                // 3) reparaciones al nombre elegido
+    const b=writeBatch(db); reps.slice(i,i+400).forEach(r=>b.update(doc(db,"reparaciones",r.id),{ cliente:keep.nombre })); await b.commit();
+  }
+  for(const c of others) await deleteDoc(doc(db,"clientes",c.id));  // 4) borrar las fichas repetidas
+  ui.lastMerge=log;
+}
+async function doMerge(keepId,otherIds){
+  const plan=planMerge(keepId,otherIds); if(!plan) return false;
+  const msg=`Se van a unir ${plan.members.length} fichas en «${plan.keep.nombre}».\n${plan.reps.length} reparación${plan.reps.length===1?"":"es"} pasa${plan.reps.length===1?"":"n"} a ese nombre.\n\nDespués podés deshacerlo desde Configuración → Deshacer última unión.`;
+  if(!confirm(msg)) return false;
+  showLoading(true);
+  try{ await execMerge(plan); showUndo(`Clientes unidos en «${plan.keep.nombre}»`,()=>undoMerge()); return true; }
+  catch(e){ showToast("No se pudo unir: "+(e.message||e),"error"); return false; }
+  finally{ showLoading(false); }
+}
+async function undoMerge(){
+  const log=ui.lastMerge; if(!log) return;
+  showLoading(true);
+  try{
+    for(const c of log.borrados) await setDoc(doc(db,"clientes",c.id),c.data);
+    await setDoc(doc(db,"clientes",log.keepId),log.keepAntes);
+    const vivas=log.renombradas.filter(x=>allRecords.some(r=>r.id===x.id));
+    for(let i=0;i<vivas.length;i+=400){ const b=writeBatch(db); vivas.slice(i,i+400).forEach(x=>b.update(doc(db,"reparaciones",x.id),{ cliente:x.antes })); await b.commit(); }
+    await deleteDoc(doc(db,"config","ultima_union")); ui.lastMerge=null;
+    showToast("Unión deshecha ✔","ok");
+  }catch(e){ showToast("No se pudo deshacer: "+(e.message||e),"error"); }
+  showLoading(false);
+}
+async function loadUltimaUnion(){ try{ const s=await getDoc(doc(db,"config","ultima_union")); ui.lastMerge=s.exists()?s.data():null; }catch(e){} }
+function renderMergePick(){
+  const q=norm($("mj-q").value), cnt=repCounts();
+  const l=allClientes.filter(c=>c.id!==mergeCtx.from && (!q||norm(c.nombre).includes(q))).slice(0,60);
+  $("mj-list").innerHTML=l.map(c=>`<button class="opt" data-act="mergeInto" data-to="${esc(c.id)}"><span>${esc(c.nombre)} <small class="muted">· ${cnt.get(norm(c.nombre))||0} rep.</small></span>${ic("chev")}</button>`).join("") || `<p class="muted">Sin resultados</p>`;
+}
 function renderClientes(){
   const f=ui.cli, q=norm(f.q);
+  const ngDup=dupGroups().length;
+  $("cli-dup").innerHTML = ngDup ? `<button class="dup-banner" data-act="dupOpen">${ic("copy")}<span>${ngDup} grupo${ngDup>1?"s":""} de clientes repetidos</span><b>Revisar</b></button>` : "";
   const counts=new Map(); allRecords.forEach(r=>{ const k=norm(r.cliente); if(k) counts.set(k,(counts.get(k)||0)+1); });
   let l=allClientes.filter(c=>!q||[c.nombre,c.telefono,c.email,c.dni].some(v=>norm(v).includes(q)));
   if(f.tab==="con") l=l.filter(c=>counts.get(norm(c.nombre)));
@@ -1027,6 +1141,7 @@ function openCli(id){
     </div>
     <div class="mt">${line("phone",esc(c.telefono))}${line("mail",esc(c.email))}${line("pin",esc(c.direccion))}${line("id",c.dni?"DNI "+esc(c.dni):"")}${line("note",esc(c.notas))}</div>
     ${reps.length?`<h4 class="mt">Reparaciones</h4><div class="list">${reps.slice(0,15).map(r=>`<div class="rep sm" data-act="openRepFromSheet" data-id="${esc(r.id)}"><div class="rep-main"><div class="rep-title">${esc(r.detalle||"-")}</div><div class="rep-sub">${esc(r.serial||"S/N")} · ${esc(r.fechaRecibido||"")}</div></div><div class="rep-side">${badge(estadoInfo(r.estado))}<div class="rep-price">${fmtMoney(num(r.total))}</div></div></div>`).join("")}</div>`:""}
+    <button class="btn ghost block mt" data-act="mergeFrom" data-id="${esc(c.id)}">${ic("copy")} Unir con otro cliente</button>
     <div class="btn-row mt"><button class="btn ghost grow" data-act="editCli" data-id="${esc(c.id)}">${ic("edit")} Editar</button><button class="btn danger grow" data-act="delCli" data-id="${esc(c.id)}">${ic("trash")} Eliminar</button></div>
   `);
 }
@@ -1050,6 +1165,13 @@ async function saveCliente(){
   const data={ nombre:$("fc-nombre").value.trim(), telefono:$("fc-telefono").value.trim(), email:$("fc-email").value.trim(),
     direccion:$("fc-direccion").value.trim(), dni:$("fc-dni").value.trim(), notas:$("fc-notas").value.trim() };
   if(!data.nombre){ showToast("El nombre es obligatorio","error"); return; }
+  if(!cliCtx.id){
+    const k=ckey(data.nombre), pk=phoneKey(data.telefono);
+    const sim=allClientes.find(c=>ckey(c.nombre)===k || (pk && phoneKey(c.telefono)===pk));
+    if(sim && !confirm(`Ya tenés un cliente parecido: «${sim.nombre}».\n\nAceptar = guardar igual como cliente nuevo.\nCancelar = usar el que ya existe.`)){
+      const ctx=cliCtx.ctx; cliCtx=null; closeSheet(); if(ctx==="wizard") $("w-cliente").value=sim.nombre; showToast("Usé el cliente que ya existía","ok"); return;
+    }
+  }
   try{
     if(cliCtx.id){
       await updateDoc(doc(db,"clientes",cliCtx.id),data);
@@ -1288,9 +1410,12 @@ function renderCalendario(){
 // ══════════════════════════════════════════════════════════
 function renderConfig(){
   const dark=document.documentElement.dataset.theme==="dark";
+  const nd=dupGroups().length;
   const row=(icn,tint,t,s,act,right)=>`<button class="menu-row" ${act?`data-act="${act}"`:""}><div class="irow-ic ${tint}">${ic(icn)}</div><div class="menu-t"><b>${t}</b><span>${s}</span></div>${right||ic("chev")}</button>`;
   $("cfg-list").innerHTML =
     row("user","t-blue","Mi perfil / Mi local","Datos que salen en los PDF","openNegocio") +
+    row("copy","t-amber","Unir clientes repetidos",nd?`${nd} grupo${nd>1?"s":""} para revisar`:"No hay repetidos","dupOpen") +
+    (ui.lastMerge?row("undo","t-red","Deshacer última unión",`Restaura «${esc(ui.lastMerge.nombre)}» y las fichas que se unieron`,"undoMerge"):"") +
     row("users","t-purple","Crear clientes desde reparaciones","Da de alta a quienes ya trajeron algo","importCli") +
     row("download","t-green","Respaldo de datos","Exportar reparaciones y copia completa","backupSheet") +
     row("moon","t-slate","Tema oscuro","Cambiar entre claro y oscuro","toggleTheme",`<span class="switch ${dark?"on":""}"><i></i></span>`) +
@@ -1435,6 +1560,20 @@ const A = {
   wizDelFoto:d=>{ wiz.fotos.splice(+d.i,1); wiz.fotosChanged=true; renderWizFotos(); },
   // clientes
   cliTab:d=>{ ui.cli.tab=d.t; renderClientes(); },
+  dupOpen:()=>{ openSheet("Clientes repetidos", dupHtml(), true); },
+  dupMerge:async d=>{
+    const g=dupCache[+d.g]; if(!g) return;
+    const sel=document.querySelector(`input[name="dg${d.g}"]:checked`), keepId=sel?sel.value:g.ids[0];
+    if(await doMerge(keepId,g.ids.filter(id=>id!==keepId))){ const b=$("sheet").querySelector(".sheet-body"); if(b && $("sheet-wrap").classList.contains("open")) b.innerHTML=dupHtml(); }
+  },
+  dupIgnore:d=>{ const g=dupCache[+d.g]; if(!g) return; try{ localStorage.setItem("jmm_dup_ign",JSON.stringify([...dupIgn(),dupSig(g.ids)])); }catch(e){} $("sheet").querySelector(".sheet-body").innerHTML=dupHtml(); renderCurrent(); },
+  mergeFrom:d=>{
+    const c=allClientes.find(x=>x.id===d.id); if(!c) return; mergeCtx={ from:c.id };
+    openSheet(`Unir «${c.nombre}» con…`, `<p class="muted">Elegí la ficha que se queda. «${esc(c.nombre)}» desaparece y sus reparaciones pasan a la que elijas.</p><label class="search">${ic("search")}<input id="mj-q" placeholder="Buscar cliente..." autocomplete="off"></label><div id="mj-list" class="list"></div>`);
+    renderMergePick(); $("mj-q").addEventListener("input",renderMergePick);
+  },
+  mergeInto:async d=>{ const from=mergeCtx&&mergeCtx.from; closeSheet(); if(from) await doMerge(d.to,[from]); },
+  undoMerge:async()=>{ if(!ui.lastMerge) return; if(confirm(`¿Deshacer la última unión de clientes («${ui.lastMerge.nombre}»)?\nVuelven las fichas y los nombres de las reparaciones como estaban.`)) await undoMerge(); },
   newCli:()=>openClienteForm(null), openCli:d=>openCli(d.id), editCli:d=>openClienteForm(d.id), saveCli:saveCliente,
   delCli:async d=>{ if(!confirm("¿Eliminar cliente?")) return; try{ await deleteDoc(doc(db,"clientes",d.id)); closeSheet(); showToast("Eliminado","ok"); }catch(e){ showToast("Error: "+e.message,"error"); } },
   favCli:async d=>{ const c=allClientes.find(x=>x.id===d.id); if(!c) return; try{ await updateDoc(doc(db,"clientes",d.id),{ fav:!c.fav }); }catch(e){ showToast("Error: "+e.message,"error"); } },
@@ -1495,7 +1634,7 @@ let appInited=false;
 function initApp(){
   if(appInited) return;
   appInited=true;
-  startListeners(); loadNegocio();
+  startListeners(); loadNegocio(); loadUltimaUnion();
   ui.view="inicio"; history.replaceState({ view:"inicio", pushed:false },"");
   render(true);
 }
@@ -1959,6 +2098,14 @@ tfoot td{font-weight:800;border-bottom:none;border-top:2px solid var(--line)}
 #app[data-view="inicio"] .fab,#app[data-view="reparaciones"] .fab{display:flex}
 #app.sel-mode .fab{display:none!important}
 .actionbar .btn{white-space:nowrap}
+.dup-banner{display:flex;align-items:center;gap:10px;width:100%;text-align:left;padding:12px 14px;margin-bottom:10px;border-radius:14px;background:var(--amber-soft);color:var(--amber);font-weight:800;font-size:13.5px}
+.dup-banner .ic{width:20px;height:20px}.dup-banner span{flex:1}.dup-banner b{font-size:12.5px}
+.dupg{background:var(--bg);border:1px solid var(--line);border-radius:14px;padding:12px;margin-bottom:12px}
+.dup-why{font-size:11.5px;font-weight:800;color:var(--amber);text-transform:uppercase;letter-spacing:.4px;margin-bottom:6px}
+.dup-opt{display:flex;align-items:center;gap:10px;padding:10px 4px;border-bottom:1px solid var(--line);cursor:pointer}
+.dup-opt input{width:20px;height:20px;accent-color:var(--primary);flex:none}
+.dup-opt div{flex:1;min-width:0}.dup-opt b{display:block}.dup-opt small{color:var(--muted);font-size:12.5px}
+.dup-opt .tag{font-size:11px;font-weight:800;color:var(--ok);background:var(--ok-soft);padding:3px 9px;border-radius:8px}
 @media(min-width:900px){ .fab{right:28px;bottom:28px} }
 @media(max-width:380px){ .kpi-val{font-size:15px} .counters{gap:7px} }
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
@@ -1970,7 +2117,7 @@ tfoot td{font-weight:800;border-bottom:none;border-top:2px solid var(--line)}
 <!-- Indicador de versión: es HTML puro (no depende de que el JS funcione)
      para que sirva para confirmar qué versión tenés cargada, incluso si algo
      se rompe. Subí el número cada vez que subas cambios nuevos a GitHub. -->
-<div id="version-badge">Reparaciones JMM · V2.1.0</div>
+<div id="version-badge">Reparaciones JMM · V2.2.0</div>
 
 <!-- Íconos -->
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
@@ -2017,6 +2164,7 @@ tfoot td{font-weight:800;border-bottom:none;border-top:2px solid var(--line)}
 <symbol id="i-note" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></symbol>
 <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></symbol>
 <symbol id="i-play" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></symbol>
+<symbol id="i-undo" viewBox="0 0 24 24"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></symbol>
 <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></symbol>
 </defs></svg>
 
@@ -2183,6 +2331,7 @@ tfoot td{font-weight:800;border-bottom:none;border-top:2px solid var(--line)}
       <div class="topbar"><button class="icon-btn menu-btn" data-act="openSide" aria-label="Menú"><svg class="ic" aria-hidden="true"><use href="#i-menu"/></svg></button><h1>Clientes</h1><button class="btn green" data-act="newCli"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg> Nuevo</button></div>
       <div class="page">
         <div class="filters"><label class="search grow"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><input id="cli-q" type="search" placeholder="Buscar cliente..." autocomplete="off"></label><button class="icon-btn square" data-act="cliMenu" aria-label="Más opciones"><svg class="ic" aria-hidden="true"><use href="#i-filter"/></svg></button></div>
+        <div id="cli-dup"></div>
         <div class="tabs scroll" id="cli-tabs"></div>
         <div id="cli-list" class="stack"></div>
       </div>
